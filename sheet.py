@@ -2,10 +2,17 @@
 """Mô hình tài liệu bản vẽ (dự án / tờ / hình chiếu / dim), dựng primitive, xuất SVG - DXF."""
 import json
 import math
+import os
 import datetime
 from xml.sax.saxutils import escape
 
 import geometry as G
+
+try:
+    from PIL import Image
+    HAVE_PIL = True
+except ImportError:  # noqa
+    HAVE_PIL = False
 
 SIZES = {"A4": (297.0, 210.0), "A3": (420.0, 297.0), "A2": (594.0, 420.0),
          "A1": (841.0, 594.0), "A0": (1189.0, 841.0)}
@@ -13,11 +20,18 @@ SCALES = [1, 2, 5, 10, 20, 25, 50, 100, 200, 250, 500, 1000, 2000, 5000]
 DIM_SPACE, PAD, TITLE_H = 32.0, 6.0, 10.0
 TB_W, TB_H = 180.0, 42.0   # khung tên ISO 7200 (rộng tối đa 180 mm)
 
-DEFAULT_WEIGHTS = {"cut": 0.30, "vis": 0.05, "hid": 0.05, "dim": 0.05,
+DEFAULT_WEIGHTS = {"cut": 0.08, "vis": 0.05, "hid": 0.05, "dim": 0.05,
                    "hatch_pct": 50.0, "hatch_gap": 2.5}   # hatch = 50% độ dày nét thấy
-MARK_DEFAULTS = {"visible": True, "text_size": 5.0, "arrow_len": 9.0, "stub_len": 10.0,
-                 "ext": 8.0, "mid": "dashdot", "label_gap": 4.0, "line_w": 0.10, "stub_w": 0.30,
-                 "bold": True}
+MARK_DEFAULTS = {"visible": True, "text_size": 5.0, "arrow_len": 9.0, "stub_len": 8.0,
+                 "ext": 6.0, "mid": "dashdot", "label_gap": 4.0, "line_w": 0.05, "stub_w": None,
+                 "bold": True, "through": False}
+# Từ khóa nhận diện thiết bị điện / gia dụng (không dim chi tiết). Chỉnh được trong app.
+EQUIP_KEYWORDS = ["fridge", "refrigerator", "tủ lạnh", "oven", "lò nướng", "lò vi sóng", "microwave",
+                  "микроволн", "холодил", "духов", "hob", "bếp từ", "bếp ga", "bếp điện", "cooker", "hood",
+                  "hút mùi", "dishwasher", "máy rửa", "washer", "máy giặt", "dryer", "máy sấy", "tivi", " tv",
+                  "điều hòa", "quạt", "đèn", "lamp", "light", "ổ cắm", "bosch", "teka", "samsung", "electrolux",
+                  "siemens", "hafele", "faber", "whirlpool", "panasonic", "sharp", "miele", "smeg", "beko",
+                  "aeg", "hotpoint", "kitchenaid"]
 
 
 def frame_rect(size):
@@ -61,8 +75,9 @@ class View:
         self.hidden = False
         self.hatch = True
         self.auto_dims = True
+        self.use_image = True   # phối cảnh: dùng ảnh chụp từ SketchUp (thấy vật liệu)
         self.dim_level = 3      # 1 = chỉ dim tổng, 2 = tổng + chi tiết, 3 = chi tiết + trung gian + tổng
-        self.dim_gap = 2.5      # khoảng cách tối thiểu giữa 2 dim chi tiết (mm giấy)
+        self.dim_gap = 6.0      # khoảng cách tối thiểu giữa 2 dim chi tiết (mm giấy)
         self.dims = []
 
     def camera(self):
@@ -80,14 +95,15 @@ class View:
         return {"type": "view", "id": self.id, "kind": self.kind, "x": self.x, "y": self.y,
                 "den": self.den, "center": self.center, "title": self.title,
                 "section": self.section, "hidden": self.hidden, "hatch": self.hatch,
-                "auto_dims": self.auto_dims, "dim_level": self.dim_level,
+                "auto_dims": self.auto_dims, "use_image": self.use_image, "dim_level": self.dim_level,
                 "dim_gap": self.dim_gap, "dims": [d.to_dict() for d in self.dims]}
 
     @staticmethod
     def from_dict(d):
         v = View(d["id"], d["kind"], d["x"], d["y"], d["den"], d["center"], d.get("title"), d.get("section"))
         v.hidden, v.hatch, v.auto_dims = d.get("hidden", False), d.get("hatch", True), d.get("auto_dims", True)
-        v.dim_level, v.dim_gap = d.get("dim_level", 3), d.get("dim_gap", 2.5)
+        v.dim_level, v.dim_gap = d.get("dim_level", 3), d.get("dim_gap", 6.0)
+        v.use_image = d.get("use_image", True)
         v.dims = [Dim.from_dict(x) for x in d.get("dims", [])]
         return v
 
@@ -143,6 +159,19 @@ FIELD_LABELS = [("title", "Tên bản vẽ"), ("project", "Dự án"), ("owner",
                 ("approved", "Người duyệt"), ("date", "Ngày")]
 
 
+def is_equipment(project, part):
+    """Thiết bị điện/gia dụng (không phải nội thất) -> không dim chi tiết."""
+    if project is not None:
+        ov = project.equip_override.get(part.name)
+        if ov is not None:
+            return ov
+        kws = project.equip_keywords
+    else:
+        kws = EQUIP_KEYWORDS
+    low = part.name.lower()
+    return any(k and k.lower() in low for k in kws)
+
+
 class Sheet:
     def __init__(self, name="Tờ 1", size="A3"):
         self.name, self.size = name, size
@@ -170,6 +199,8 @@ class Project:
         self.model_path = ""
         self.decimals = 0
         self.weights = dict(DEFAULT_WEIGHTS)
+        self.equip_keywords = list(EQUIP_KEYWORDS)
+        self.equip_override = {}      # tên chi tiết -> True (thiết bị) / False (nội thất)
         self.next_id = 1
         self.defaults = {"title": "BẢN VẼ TRIỂN KHAI", "project": "", "owner": "", "number": "BV-01",
                          "rev": "A", "created": "", "approved": "",
@@ -182,7 +213,8 @@ class Project:
 
     def to_dict(self):
         return {"format": "THDRAFT", "version": 1, "name": self.name, "model_path": self.model_path,
-                "decimals": self.decimals, "weights": self.weights, "next_id": self.next_id, "defaults": self.defaults,
+                "decimals": self.decimals, "weights": self.weights, "equip_keywords": self.equip_keywords,
+                "equip_override": self.equip_override, "next_id": self.next_id, "defaults": self.defaults,
                 "sheets": [s.to_dict() for s in self.sheets]}
 
     @staticmethod
@@ -191,6 +223,8 @@ class Project:
         p.name, p.model_path = d.get("name", ""), d.get("model_path", "")
         p.decimals, p.next_id = d.get("decimals", 0), d.get("next_id", 1)
         p.weights.update(d.get("weights", {}))
+        p.equip_keywords = d.get("equip_keywords", p.equip_keywords)
+        p.equip_override = d.get("equip_override", {})
         p.defaults.update(d.get("defaults", {}))
         p.sheets = [Sheet.from_dict(s) for s in d.get("sheets", [])] or [Sheet()]
         return p
@@ -223,7 +257,7 @@ def _thin(vals, lo, hi, gap):
     return keep
 
 
-def auto_dims(view, model):
+def auto_dims(view, model, project=None):
     """Dim đầy đủ nhiều tầng, đọc từ kích thước thật các chi tiết trong SketchUp:
     tầng 1 = dim chi tiết, tầng 2 = dim cụm/trung gian, tầng cuối = dim tổng."""
     view.dims = [d for d in view.dims if not d.auto]
@@ -233,6 +267,8 @@ def auto_dims(view, model):
     umin, umax, vmin, vmax = G.extents(model.corners(), cam)
     us, vs = [], []
     for p in model.parts:
+        if is_equipment(project, p):
+            continue          # thiết bị điện: không dim chi tiết
         c = [(x, y, z) for x in (p.bmin[0], p.bmax[0]) for y in (p.bmin[1], p.bmax[1])
              for z in (p.bmin[2], p.bmax[2])]
         a, b, c2, d = G.extents(c, cam)
@@ -258,7 +294,7 @@ def auto_dims(view, model):
         for tier in tiers:
             segs, stags, cnt = [], [], 0
             for a, b in zip(tier, tier[1:]):
-                need = len(str(int(round(b - a)))) * 1.25 + 1.0
+                need = len(str(int(round(b - a)))) * 1.75 + 0.8
                 if (b - a) * k < need:
                     cnt += 1
                     stags.append(1 if cnt % 2 else 2)
@@ -358,8 +394,23 @@ def dim_prims(view, d, ox, oy, dec, tags, wt):
     return out
 
 
+def _slab(p0, u, rect):
+    """Khoảng tham số s để đường p0 + s*u nằm trong hình chữ nhật rect (x0, y0, x1, y1)."""
+    lo, hi = -1e9, 1e9
+    for p, d, a, b in ((p0[0], u[0], rect[0], rect[2]), (p0[1], u[1], rect[1], rect[3])):
+        if abs(d) < 1e-9:
+            if p < a or p > b:
+                return None
+        else:
+            s1, s2 = (a - p) / d, (b - p) / d
+            if s1 > s2:
+                s1, s2 = s2, s1
+            lo, hi = max(lo, s1), min(hi, s2)
+    return (lo, hi) if lo <= hi else None
+
+
 def section_marks(plan, sec, model, ox, oy, wt):
-    """Ký hiệu đường cắt trên mặt bằng - mọi thông số lấy từ sec.section['mark'] (tùy chỉnh được)."""
+    """Ký hiệu đường cắt trên mặt bằng. Hai đầu (nét đậm + mũi tên + tên) luôn nằm NGOÀI vùng dim."""
     mk = dict(MARK_DEFAULTS)
     mk.update(sec.section.get("mark", {}))
     if not mk["visible"]:
@@ -370,27 +421,45 @@ def section_marks(plan, sec, model, ox, oy, wt):
     if G.length(t) < 1e-6:
         return []
     t = G.unit(t)
-    smin = min(G.dot(G.sub(c, pt), t) for c in model.corners())
-    smax = max(G.dot(G.sub(c, pt), t) for c in model.corners())
-    ext = mk["ext"] * plan.den
     cam = plan.camera()
     pp = lambda q: (ox + cam.project(q)[0] * k, oy - cam.project(q)[1] * k)
-    e1 = pp(G.add(pt, G.mul(t, smin - ext)))
-    e2 = pp(G.add(pt, G.mul(t, smax + ext)))
+    p0 = pp(pt)
+    ux, uy = G.dot(t, cam.right), -G.dot(t, cam.up)
+    ul = math.hypot(ux, uy)
+    if ul < 1e-9:
+        return []
+    ux, uy = ux / ul, uy / ul
+    # vùng vật thể và vùng "cấm" gồm cả dim (phải + dưới)
+    umin, umax, vmin, vmax = G.extents(model.corners(), cam)
+    obj = (ox + umin * k, oy - vmax * k, ox + umax * k, oy - vmin * k)
+    right = max([obj[2]] + [ox + d.off for d in plan.dims if d.kind == "v"]) + 6.0
+    bottom = max([obj[3]] + [oy + d.off for d in plan.dims if d.kind == "h"]) + 13.0   # chừa chỗ cho tên hình
+    keep = (obj[0] - 4.0, obj[1] - 4.0, right, bottom)
+    span = _slab(p0, (ux, uy), keep)
+    if span is None:
+        span = (-ul * 20.0, ul * 20.0)
+    s_lo, s_hi = span[0] - mk["ext"] - mk["stub_len"], span[1] + mk["ext"] + mk["stub_len"]
+    e1 = (p0[0] + ux * s_lo, p0[1] + uy * s_lo)
+    e2 = (p0[0] + ux * s_hi, p0[1] + uy * s_hi)
     tg = ("v%d" % plan.id, "k%d" % sec.id)
     out = []
     if mk["mid"] != "none":
-        out.append(L(e1[0], e1[1], e2[0], e2[1], mk["line_w"], mk["mid"], "SECTION", tg))
-    ux, uy = e2[0] - e1[0], e2[1] - e1[1]
-    ul = math.hypot(ux, uy)
-    if ul < 1e-6:
-        return out
-    ux, uy = ux / ul, uy / ul
+        if mk["through"]:
+            a, b = e1, e2
+        else:   # chỉ vẽ nét giữa trong phạm vi vật thể, không cắt ngang dim
+            o = _slab(p0, (ux, uy), (obj[0] - 3, obj[1] - 3, obj[2] + 3, obj[3] + 3))
+            a = b = None
+            if o:
+                a = (p0[0] + ux * o[0], p0[1] + uy * o[0])
+                b = (p0[0] + ux * o[1], p0[1] + uy * o[1])
+        if a and b:
+            out.append(L(a[0], a[1], b[0], b[1], mk["line_w"], mk["mid"], "SECTION", tg))
     look = G.mul(n, -1)
     lx, ly = G.dot(look, cam.right), -G.dot(look, cam.up)
     ll = math.hypot(lx, ly) or 1.0
     lx, ly = lx / ll, ly / ll
-    sw, al = mk["stub_w"], mk["arrow_len"]
+    sw = mk["stub_w"] or wt["cut"]
+    al = mk["arrow_len"]
     for (ex, ey), sg in ((e1, 1.0), (e2, -1.0)):
         out.append(L(ex, ey, ex + ux * mk["stub_len"] * sg, ey + uy * mk["stub_len"] * sg, sw, "solid", "SECTION", tg))
         tx, ty = ex + lx * al, ey + ly * al
@@ -405,6 +474,42 @@ def section_marks(plan, sec, model, ox, oy, wt):
     return out
 
 
+_IMG_INFO = {}
+
+
+def axo_image(model, view):
+    """Vị trí ảnh chụp SketchUp trên giấy: (cx, cy, w, h, path, crop_px) hoặc None."""
+    ax = getattr(model, "axo", None)
+    if not (HAVE_PIL and ax and view.kind == "axo" and view.use_image):
+        return None
+    path = os.path.join(model.dir, ax.get("file", ""))
+    try:
+        mt = os.path.getmtime(path)
+    except OSError:
+        return None
+    key = (path, mt)
+    if key not in _IMG_INFO:
+        try:
+            im = Image.open(path)
+            im.load()
+            iw, ih = im.size
+            bb = im.convert("RGBA").split()[3].point(lambda a: 255 if a > 8 else 0).getbbox() or (0, 0, iw, ih)
+            _IMG_INFO.clear()
+            _IMG_INFO[key] = (iw, ih, bb)
+        except Exception:  # noqa
+            return None
+    iw, ih, bb = _IMG_INFO[key]
+    k = 1.0 / view.den
+    H = ax["height_mm"] * k
+    W = H * ax.get("aspect", iw / float(ih))
+    u, v, _ = view.camera().project(tuple(ax["target"]))
+    cx0, cy0 = view.x + u * k, view.y - v * k
+    sx, sy = W / iw, H / ih
+    cx = cx0 + ((bb[0] + bb[2]) / 2.0 - iw / 2.0) * sx
+    cy = cy0 + ((bb[1] + bb[3]) / 2.0 - ih / 2.0) * sy
+    return cx, cy, (bb[2] - bb[0]) * sx, (bb[3] - bb[1]) * sy, path, bb
+
+
 def view_prims(project, sheet, view, model, renderer):
     out = []
     wt = project.weights
@@ -412,10 +517,14 @@ def view_prims(project, sheet, view, model, renderer):
     ox, oy, k = view.x, view.y, 1.0 / view.den
     res = renderer.get(model, view)
     P = lambda s: (ox + s[0] * k, oy - s[1] * k, ox + s[2] * k, oy - s[3] * k)
-    for s in res.visible:
-        out.append(L(*P(s), wt["vis"], "solid", "VISIBLE", tg))
-    for s in res.hidden:
-        out.append(L(*P(s), wt["hid"], "dash", "HIDDEN", tg))
+    img = axo_image(model, view)
+    if img:
+        out.append(("I",) + img + (tg,))
+    else:
+        for s in res.visible:
+            out.append(L(*P(s), wt["vis"], "solid", "VISIBLE", tg))
+        for s in res.hidden:
+            out.append(L(*P(s), wt["hid"], "dash", "HIDDEN", tg))
     if view.kind == "section":
         if view.hatch:
             hw = max(wt["vis"] * wt["hatch_pct"] / 100.0, 0.01)
@@ -431,11 +540,13 @@ def view_prims(project, sheet, view, model, renderer):
                 out += section_marks(view, sec, model, ox, oy, wt)
     umin, umax, vmin, vmax = res.extent
     bottom = oy - vmin * k
+    if img:
+        bottom = max(bottom, img[1] + img[3] / 2.0)
     hdims = [d.off for d in view.dims if d.kind == "h"]
     if hdims:
         bottom = max(bottom, oy + max(hdims))
     ty = bottom + (6.0 if view.kind == "axo" else 9.0)
-    out.append(L(ox - 30, ty - 4.5, ox + 30, ty - 4.5, 0.35, "solid", "TEXT", tg))
+    out.append(L(ox - 30, ty - 4.5, ox + 30, ty - 4.5, 0.25, "solid", "TEXT", tg))
     out.append(T(ox, ty, "%s   TL 1:%d" % (view.title, view.den), 4, "c", 0, True, "TEXT", tg))
     return out
 
@@ -484,26 +595,26 @@ def frame_prims(sheet, idx, total):
     l, t, r, b = frame_rect(sheet.size)
     out = [L(0, 0, W, 0, 0.18, "solid", "FRAME"), L(W, 0, W, H, 0.18, "solid", "FRAME"),
            L(W, H, 0, H, 0.18, "solid", "FRAME"), L(0, H, 0, 0, 0.18, "solid", "FRAME")]
-    out += [L(l, t, r, t, 0.7, "solid", "FRAME"), L(r, t, r, b, 0.7, "solid", "FRAME"),
-            L(r, b, l, b, 0.7, "solid", "FRAME"), L(l, b, l, t, 0.7, "solid", "FRAME")]
+    out += [L(l, t, r, t, 0.5, "solid", "FRAME"), L(r, t, r, b, 0.5, "solid", "FRAME"),
+            L(r, b, l, b, 0.5, "solid", "FRAME"), L(l, b, l, t, 0.5, "solid", "FRAME")]
     # dấu căn giữa
-    out += [L(W / 2, 0, W / 2, t + 5, 0.7, "solid", "FRAME"), L(W / 2, H, W / 2, b - 5, 0.7, "solid", "FRAME"),
-            L(0, H / 2, l + 5, H / 2, 0.7, "solid", "FRAME"), L(W, H / 2, r - 5, H / 2, 0.7, "solid", "FRAME")]
+    out += [L(W / 2, 0, W / 2, t + 5, 0.5, "solid", "FRAME"), L(W / 2, H, W / 2, b - 5, 0.5, "solid", "FRAME"),
+            L(0, H / 2, l + 5, H / 2, 0.5, "solid", "FRAME"), L(W, H / 2, r - 5, H / 2, 0.5, "solid", "FRAME")]
     # lưới toạ độ (vùng tham chiếu), mỗi vùng khoảng 50 mm
     nx = max(2, int(round((r - l) / 50.0) / 2) * 2)
     ny = max(2, int(round((b - t) / 50.0) / 2) * 2)
     for i in range(nx + 1):
         x = l + (r - l) * i / nx
-        out.append(L(x, t, x, t - 5, 0.35, "solid", "FRAME"))
-        out.append(L(x, b, x, b + 5, 0.35, "solid", "FRAME"))
+        out.append(L(x, t, x, t - 5, 0.25, "solid", "FRAME"))
+        out.append(L(x, b, x, b + 5, 0.25, "solid", "FRAME"))
         if i < nx:
             xc = x + (r - l) / nx / 2
             out.append(T(xc, t - 2.5, str(i + 1), 2.5, "c", 0, False, "FRAME"))
             out.append(T(xc, b + 2.5, str(i + 1), 2.5, "c", 0, False, "FRAME"))
     for j in range(ny + 1):
         y = t + (b - t) * j / ny
-        out.append(L(l, y, l - 5, y, 0.35, "solid", "FRAME"))
-        out.append(L(r, y, r + 5, y, 0.35, "solid", "FRAME"))
+        out.append(L(l, y, l - 5, y, 0.25, "solid", "FRAME"))
+        out.append(L(r, y, r + 5, y, 0.25, "solid", "FRAME"))
         if j < ny:
             yc = y + (b - t) / ny / 2
             ch = chr(65 + j)
@@ -512,7 +623,7 @@ def frame_prims(sheet, idx, total):
     # khung tên ISO 7200
     x0, y0 = r - TB_W, b - TB_H
     f = sheet.fields
-    out += [L(x0, y0, r, y0, 0.7, "solid", "FRAME"), L(x0, y0, x0, b, 0.7, "solid", "FRAME")]
+    out += [L(x0, y0, r, y0, 0.5, "solid", "FRAME"), L(x0, y0, x0, b, 0.5, "solid", "FRAME")]
     cells = [(0, 0, 110, 14, "Tên bản vẽ / Title", f.get("title", ""), 5, True),
              (110, 0, 70, 14, "Số hiệu / Document No.", f.get("number", ""), 4, True),
              (0, 14, 110, 14, "Dự án / Project", f.get("project", ""), 3.5, False),
@@ -524,18 +635,18 @@ def frame_prims(sheet, idx, total):
              (110, 28, 20, 14, "Sửa / Rev.", f.get("rev", ""), 3.5, False),
              (130, 28, 50, 14, "Tờ / Sheet", "%d / %d" % (idx, total), 3.5, False)]
     for cx, cy, cw, ch_, label, val, size, bold in cells:
-        out.append(L(x0 + cx, y0 + cy, x0 + cx + cw, y0 + cy, 0.35, "solid", "FRAME"))
-        out.append(L(x0 + cx, y0 + cy, x0 + cx, y0 + cy + ch_, 0.35, "solid", "FRAME"))
+        out.append(L(x0 + cx, y0 + cy, x0 + cx + cw, y0 + cy, 0.25, "solid", "FRAME"))
+        out.append(L(x0 + cx, y0 + cy, x0 + cx, y0 + cy + ch_, 0.25, "solid", "FRAME"))
         out.append(T(x0 + cx + 1, y0 + cy + 1.8, label, 1.8, "cl", 0, False, "FRAME"))
         out.append(T(x0 + cx + cw / 2, y0 + cy + ch_ * 0.65, val, size, "c", 0, bold, "FRAME"))
-    out.append(L(x0, b, r, b, 0.7, "solid", "FRAME"))
+    out.append(L(x0, b, r, b, 0.5, "solid", "FRAME"))
     # ký hiệu hình chiếu góc thứ nhất (ISO 5456-2)
     sx, sy = x0 - 36, b - 13
-    out += [L(sx, sy + 2, sx + 10, sy + 4, 0.35, "solid", "FRAME"), L(sx, sy + 10, sx + 10, sy + 8, 0.35, "solid", "FRAME"),
-            L(sx, sy + 2, sx, sy + 10, 0.35, "solid", "FRAME"), L(sx + 10, sy + 4, sx + 10, sy + 8, 0.35, "solid", "FRAME")]
+    out += [L(sx, sy + 2, sx + 10, sy + 4, 0.25, "solid", "FRAME"), L(sx, sy + 10, sx + 10, sy + 8, 0.25, "solid", "FRAME"),
+            L(sx, sy + 2, sx, sy + 10, 0.25, "solid", "FRAME"), L(sx + 10, sy + 4, sx + 10, sy + 8, 0.25, "solid", "FRAME")]
     for rad in (4.0, 2.0):
         pts = [(sx + 24 + rad * math.cos(a * math.pi / 12), sy + 6 + rad * math.sin(a * math.pi / 12)) for a in range(25)]
-        out += [L(pts[i][0], pts[i][1], pts[i + 1][0], pts[i + 1][1], 0.35, "solid", "FRAME") for i in range(24)]
+        out += [L(pts[i][0], pts[i][1], pts[i + 1][0], pts[i + 1][1], 0.25, "solid", "FRAME") for i in range(24)]
     return out
 
 
@@ -562,8 +673,11 @@ def view_region(size, kind):
     vh = ch - TITLE_H
     if kind == "axo":
         return cw, ch, area, (cw - 2 * PAD, vh - 2 * PAD, cw / 2.0, vh / 2.0)
-    aw, ah = cw - PAD - DIM_SPACE, vh - PAD - DIM_SPACE
-    return cw, ch, area, (aw, ah, PAD + aw / 2.0, PAD + ah / 2.0)
+    padl, padt = PAD, PAD
+    if kind == "plan":          # chừa chỗ cho ký hiệu đường cắt (mũi tên + tên) ở bên trái và phía trên
+        padl, padt = PAD + 14.0, PAD + 10.0
+    aw, ah = cw - padl - DIM_SPACE, vh - padt - DIM_SPACE
+    return cw, ch, area, (aw, ah, padl + aw / 2.0, padt + ah / 2.0)
 
 
 def auto_sheets(project, model, size="A3", side="left"):
@@ -578,10 +692,9 @@ def auto_sheets(project, model, size="A3", side="left"):
     tmp = [View(0, k, 0, 0, 1, center, section=s) for k, s in specs]
     dens = {}
     for kind in ("ortho", "axo"):
-        sel = [v for v in tmp if (v.kind == "axo") == (kind == "axo")]
-        cw, ch, area, (aw, ah, _, _) = view_region(size, "axo" if kind == "axo" else "x")
         need = 0.0
-        for v in sel:
+        for v in [v for v in tmp if (v.kind == "axo") == (kind == "axo")]:
+            cw, ch, area, (aw, ah, _, _) = view_region(size, v.kind)
             a, b, c, d = G.extents(model.corners(), v.camera())
             need = max(need, (b - a) / aw, (d - c) / ah)
         dens[kind] = pick_scale(need)
@@ -595,7 +708,7 @@ def auto_sheets(project, model, size="A3", side="left"):
             v.den = dens["axo" if v.kind == "axo" else "ortho"]
             v.x = area[0] + (i % 3) * cw + dx
             v.y = area[1] + (i // 3) * ch + dy
-            auto_dims(v, model)
+            auto_dims(v, model, project)
             sh.items.append(v)
         project.sheets.append(sh)
 
@@ -630,7 +743,16 @@ def to_svg(prims, size):
          '<g stroke="#000" stroke-linecap="round" fill="none">']
     texts = []
     for p in prims:
-        if p[0] == "L":
+        if p[0] == "I":
+            _, cx, cy, w, h, path, bb, _ = p
+            import base64
+            import io
+            im = Image.open(path).convert("RGBA").crop(bb)
+            buf = io.BytesIO()
+            im.save(buf, "PNG")
+            o.append('<image x="%.3f" y="%.3f" width="%.3f" height="%.3f" preserveAspectRatio="none" href="data:image/png;base64,%s"/>' % (
+                cx - w / 2, cy - h / 2, w, h, base64.b64encode(buf.getvalue()).decode()))
+        elif p[0] == "L":
             _, x1, y1, x2, y2, w, st, layer, _ = p
             da = DASH.get(st)
             o.append('<line x1="%.3f" y1="%.3f" x2="%.3f" y2="%.3f" stroke-width="%g"%s/>' % (
@@ -655,7 +777,7 @@ def _dxf_text(s):
 
 def to_dxf(prims, size):
     W, H = SIZES[size]
-    layers = sorted({p[7] if p[0] == "L" else p[8] for p in prims})
+    layers = sorted({p[7] if p[0] == "L" else p[8] for p in prims if p[0] in "LT"})
     colors = {"VISIBLE": 7, "HIDDEN": 8, "CUT": 1, "HATCH": 9, "DIM": 3, "TEXT": 7, "FRAME": 7, "SECTION": 5}
     o = ["0", "SECTION", "2", "HEADER", "9", "$ACADVER", "1", "AC1009", "0", "ENDSEC",
          "0", "SECTION", "2", "TABLES",
@@ -670,6 +792,8 @@ def to_dxf(prims, size):
     o += ["0", "ENDTAB", "0", "ENDSEC", "0", "SECTION", "2", "ENTITIES"]
     lt = {"solid": "CONTINUOUS", "dash": "DASHED", "dashdot": "DASHDOT"}
     for p in prims:
+        if p[0] == "I":
+            continue
         if p[0] == "L":
             _, x1, y1, x2, y2, w, st, layer, _ = p
             o += ["0", "LINE", "8", layer, "6", lt[st], "10", "%.4f" % x1, "20", "%.4f" % (H - y1), "30", "0",

@@ -2,6 +2,7 @@
 #
 # TH_DraftLink.rb - cầu nối SketchUp <-> ứng dụng TH Draft
 #
+# * Chụp ảnh phối cảnh trục đo (có vật liệu/texture) của vật thể để đưa vào bản vẽ.
 # * Xuất vật thể đang chọn (hình học + kích thước thật, đơn vị mm) ra
 #   ~/THDraft/live.thmodel.json để TH Draft đọc và tự cập nhật.
 # * "Liên kết trực tiếp": SketchUp lắng nghe yêu cầu từ TH Draft (menu Kết nối SketchUp >
@@ -24,6 +25,8 @@ module TH
     MM       = 25.4
 
     @timer = nil
+    @capture = true       # chụp ảnh phối cảnh khi gửi (bật/tắt trong menu)
+    AXO_PX = 2400         # độ rộng ảnh chụp (pixel)
     @last_pids = []
     @launched = false
 
@@ -126,6 +129,57 @@ module TH
       end
     end
 
+
+    # Chụp ảnh phối cảnh trục đo (camera song song, hướng nhìn (1,-1,1)) của đúng các vật thể đã chọn.
+    # Trả về thông tin để TH Draft đặt ảnh đúng tỷ lệ; model được trả về nguyên trạng.
+    def self.capture_axo(model, sel)
+      view = model.active_view
+      old = view.camera
+      saved = [old.eye, old.target, old.up, old.perspective?, old.fov, (old.height rescue nil)]
+      ro = model.rendering_options
+      keys = %w[DisplaySectionPlanes DrawGround DrawHorizon DisplayWatermarks]
+      oldro = {}
+      keys.each { |k| oldro[k] = ro[k] }
+      bb = Geom::BoundingBox.new
+      sel.each { |e| bb.add(e.bounds) }
+      info = nil
+      model.start_operation('TH Draft: chụp phối cảnh', true)
+      begin
+        model.entities.each do |e|
+          next if sel.include?(e) || e.is_a?(Sketchup::SectionPlane)
+          e.hidden = true if e.respond_to?(:hidden=)
+        end
+        (model.entities.active_section_plane = nil) rescue nil
+        keys.each { |k| (ro[k] = false) rescue nil }
+        dir = Geom::Vector3d.new(1, -1, 1).normalize
+        cam = Sketchup::Camera.new(bb.center.offset(dir, [bb.diagonal, 1.0].max * 3.0), bb.center, Z_AXIS)
+        cam.perspective = false
+        view.camera = cam
+        view.zoom_extents
+        c = view.camera
+        f = AXO_PX.to_f / view.vpwidth
+        w = (view.vpwidth * f).round
+        h = (view.vpheight * f).round
+        path = File.join(LINK_DIR, 'axo.png')
+        File.delete(path) if File.exist?(path)
+        view.write_image(filename: path, width: w, height: h, antialias: true, transparent: true)
+        if File.exist?(path)
+          info = { file: 'axo.png', height_mm: (c.height * MM).round(3), aspect: w.to_f / h,
+                   target: mm(c.target), dir: [dir.x, dir.y, dir.z] }
+        end
+      ensure
+        model.abort_operation
+        cam2 = Sketchup::Camera.new(saved[0], saved[1], saved[2], saved[3], saved[4] || 35.0)
+        cam2.height = saved[5] if !saved[3] && saved[5]
+        view.camera = cam2
+        keys.each { |k| (ro[k] = oldro[k]) rescue nil }
+      end
+      info
+    rescue StandardError => e
+      puts "[TH Draft] không chụp được phối cảnh: #{e.message}"
+      nil
+    end
+
     def self.export(sel = nil, quiet = false)
       model = Sketchup.active_model
       sel ||= targets(model)
@@ -152,6 +206,11 @@ module TH
         bounds: { min: mins, max: maxs },
         parts: parts, sections: sections(model)
       }
+      if @capture
+        Sketchup.status_text = 'TH Draft: đang chụp ảnh phối cảnh...'
+        axo = capture_axo(model, sel)
+        data[:axo] = axo if axo
+      end
       FileUtils.mkdir_p(LINK_DIR)
       tmp = LIVE + '.tmp'
       File.open(tmp, 'w:UTF-8') { |f| f.write(JSON.generate(data)) }
@@ -224,10 +283,14 @@ module TH
       c2.tooltip = 'Cho phép TH Draft yêu cầu SketchUp xuất lại dữ liệu'
       c2.set_validation_proc { @timer ? MF_CHECKED : MF_UNCHECKED }
       c3 = UI::Command.new('Mở TH Draft') { launch_app }
+      c4 = UI::Command.new('Chụp ảnh phối cảnh (thấy vật liệu)') { @capture = !@capture }
+      c4.tooltip = 'Gửi kèm ảnh phối cảnh có vật liệu để đưa vào bản vẽ'
+      c4.set_validation_proc { @capture ? MF_CHECKED : MF_UNCHECKED }
       menu = UI.menu('Extensions').add_submenu('TH Draft (liên kết)')
       menu.add_item(c1)
       menu.add_item(c2)
       menu.add_item(c3)
+      menu.add_item(c4)
       file_loaded(__FILE__)
     end
   end

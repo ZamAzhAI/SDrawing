@@ -10,6 +10,22 @@ from tkinter import ttk, filedialog, messagebox, simpledialog
 
 import geometry as G
 import sheet as S
+import pdfout
+from icons_data import WHITE, DARK
+
+try:
+    from PIL import Image, ImageTk
+    HAVE_PIL = True
+except ImportError:  # noqa
+    HAVE_PIL = False
+
+# bảng màu: nền ghi xám, nút cam
+BG_DARK, PANEL, PANEL_DK, CANVAS_BG = "#3d4249", "#dcdfe3", "#c4c8ce", "#7d838c"
+ORANGE, ORANGE_HI, ORANGE_DK = "#F28C1E", "#FFA43A", "#C96F0B"
+TEXT_DK = "#2b2f36"
+MODEL_LAYERS = {"VISIBLE", "HIDDEN", "CUT", "HATCH", "DIM", "SECTION"}
+VIEW_KINDS = [("Mặt đứng", "front"), ("Mặt sau", "back"), ("Mặt bên trái", "left"),
+              ("Mặt bên phải", "right"), ("Mặt bằng", "plan"), ("Phối cảnh trục đo", "axo")]
 
 LINK_DIR = os.path.join(os.path.expanduser("~"), "THDraft")
 LIVE = os.path.join(LINK_DIR, "live.thmodel.json")
@@ -39,72 +55,173 @@ class App(tk.Tk):
         self.tmp = None            # trạng thái công cụ nhiều bước
         self.undo = []
         self.live_mtime = 0.0
-        self.lw_boost = 4.0       # phóng độ dày nét khi xem trên màn hình (không ảnh hưởng bản in)
+        self.lw_boost = 3.0       # phóng độ dày nét khi xem trên màn hình (không ảnh hưởng bản in)
         self.auto_update = tk.BooleanVar(value=True)
         self.status = tk.StringVar(value="Sẵn sàng. Mở dữ liệu SketchUp để bắt đầu.")
+        self._photos = []
+        self._photo_cache = {}
+        self.icons = {}
         self._build_ui()
         self._write_app_info()
         self.after(300, self.fit)
         self.after(1000, self.poll_link)
 
     # ------------------------------------------------------------ giao diện
+    def icon(self, name, dark=False):
+        key = (name, dark)
+        if key not in self.icons:
+            self.icons[key] = tk.PhotoImage(data=(DARK if dark else WHITE)[name])
+        return self.icons[key]
+
+    def _style(self):
+        st = ttk.Style(self)
+        try:
+            st.theme_use("clam")
+        except tk.TclError:
+            pass
+        st.configure(".", background=PANEL, foreground=TEXT_DK, font=("Segoe UI", 9))
+        st.configure("TFrame", background=PANEL)
+        st.configure("TLabel", background=PANEL, foreground=TEXT_DK)
+        st.configure("TCheckbutton", background=PANEL, foreground=TEXT_DK)
+        st.map("TCheckbutton", background=[("active", PANEL)])
+        st.configure("TEntry", fieldbackground="white", padding=3)
+        st.configure("TCombobox", fieldbackground="white", padding=3)
+        st.configure("TButton", background=ORANGE, foreground="white", font=("Segoe UI", 9, "bold"),
+                     padding=(8, 5), borderwidth=0, focusthickness=0)
+        st.map("TButton", background=[("active", ORANGE_HI), ("pressed", ORANGE_DK)],
+               foreground=[("active", "white")])
+        st.configure("Treeview", background="#f1f2f4", fieldbackground="#f1f2f4", foreground=TEXT_DK,
+                     rowheight=24, borderwidth=0)
+        st.map("Treeview", background=[("selected", ORANGE)], foreground=[("selected", "white")])
+        st.configure("TPanedwindow", background=PANEL_DK)
+        st.configure("Head.TLabel", background=BG_DARK, foreground="white", font=("Segoe UI", 10, "bold"),
+                     padding=(10, 6))
+
+    def _tbtn(self, parent, text, icon, cmd=None, tool=None):
+        kw = dict(text=text, image=self.icon(icon), compound="top", bg=ORANGE, fg="white", bd=0,
+                  activebackground=ORANGE_HI, activeforeground="white", font=("Segoe UI", 8, "bold"),
+                  padx=7, pady=4, cursor="hand2", highlightthickness=0)
+        if tool:
+            b = tk.Radiobutton(parent, value=tool, variable=self.tool, indicatoron=False, selectcolor=ORANGE_DK,
+                               offrelief="flat", relief="flat", command=self.on_tool, **kw)
+        else:
+            b = tk.Button(parent, command=cmd, relief="flat", **kw)
+            b.bind("<Enter>", lambda e: b.config(bg=ORANGE_HI))
+            b.bind("<Leave>", lambda e: b.config(bg=ORANGE))
+        b.pack(side="left", padx=2)
+        return b
+
+    def _group(self, parent, title):
+        f = tk.Frame(parent, bg=BG_DARK)
+        f.pack(side="left", padx=(8, 4), pady=(6, 2))
+        row = tk.Frame(f, bg=BG_DARK)
+        row.pack()
+        tk.Label(f, text=title, bg=BG_DARK, fg="#aab0b9", font=("Segoe UI", 7, "bold")).pack(pady=(2, 0))
+        return row
+
+    def _menu(self, parent, title, items):
+        m = tk.Menu(parent, tearoff=0)
+        for it in items:
+            if it is None:
+                m.add_separator()
+            elif it[0] == "check":
+                m.add_checkbutton(label=it[1], variable=it[2])
+            else:
+                label, icon, cmd = it[:3]
+                kw = {"accelerator": it[3]} if len(it) > 3 else {}
+                m.add_command(label=" " + label, image=self.icon(icon, True), compound="left", command=cmd, **kw)
+        parent.add_cascade(label=title, menu=m)
+
     def _build_ui(self):
-        m = tk.Menu(self)
-        f = tk.Menu(m, tearoff=0)
-        f.add_command(label="Mở dữ liệu SketchUp (.thmodel.json)…", command=self.open_model)
-        f.add_command(label="Mở dự án (.thdraft)…", command=self.open_project, accelerator="Ctrl+O")
-        f.add_command(label="Lưu", command=self.save, accelerator="Ctrl+S")
-        f.add_command(label="Lưu thành…", command=lambda: self.save(True))
-        f.add_separator()
-        f.add_command(label="Xuất SVG – tờ hiện tại…", command=lambda: self.export("svg", False))
-        f.add_command(label="Xuất SVG – tất cả các tờ…", command=lambda: self.export("svg", True))
-        f.add_command(label="Xuất DXF – tờ hiện tại…", command=lambda: self.export("dxf", False))
-        f.add_command(label="Xuất DXF – tất cả các tờ…", command=lambda: self.export("dxf", True))
-        f.add_separator()
-        f.add_command(label="Thoát", command=self.destroy)
-        m.add_cascade(label="Tệp", menu=f)
-        b = tk.Menu(m, tearoff=0)
-        for sz in ("A3", "A4", "A2", "A1"):
-            b.add_command(label="Tạo bộ bản vẽ tự động – khổ %s" % sz, command=lambda s=sz: self.auto_set(s))
-        b.add_separator()
-        b.add_command(label="Thêm tờ mới", command=self.add_sheet)
-        b.add_command(label="Xóa tờ hiện tại", command=self.del_sheet)
-        b.add_command(label="Chèn bảng kê chi tiết (kích thước từ SketchUp)", command=self.add_schedule)
-        b.add_command(label="Đổi số lẻ của dim (0 ↔ 1)", command=self.toggle_decimals)
-        b.add_command(label="Cài đặt độ dày nét / hatch…", command=self.weights_dialog)
-        m.add_cascade(label="Bản vẽ", menu=b)
-        k = tk.Menu(m, tearoff=0)
-        k.add_checkbutton(label="Tự cập nhật khi SketchUp gửi dữ liệu mới", variable=self.auto_update)
-        k.add_command(label="Yêu cầu SketchUp xuất lại", command=self.request_export)
-        k.add_command(label="Nạp lại dữ liệu liên kết", command=lambda: self.load_model(LIVE, True))
-        m.add_cascade(label="Kết nối SketchUp", menu=k)
-        self.config(menu=m)
+        self._style()
+        self.configure(bg=BG_DARK)
+        bar = tk.Menu(self)
+        self._menu(bar, "Tệp", [
+            ("Mở dữ liệu SketchUp…", "open", self.open_model),
+            ("Mở dự án…", "folder", self.open_project, "Ctrl+O"),
+            ("Lưu", "save", self.save, "Ctrl+S"),
+            ("Lưu thành…", "save", lambda: self.save(True)), None,
+            ("Xuất PDF – tờ hiện tại…", "pdf", lambda: self.export_pdf(False)),
+            ("Xuất PDF – tất cả các tờ…", "pdf", lambda: self.export_pdf(True)),
+            ("Xuất SVG – tờ hiện tại…", "svg", lambda: self.export("svg", False)),
+            ("Xuất SVG – tất cả các tờ…", "svg", lambda: self.export("svg", True)),
+            ("Xuất DXF – tờ hiện tại…", "dxf", lambda: self.export("dxf", False)),
+            ("Xuất DXF – tất cả các tờ…", "dxf", lambda: self.export("dxf", True)), None,
+            ("Thoát", "undo", self.destroy)])
+        self._menu(bar, "Bản vẽ", [
+            ("Tạo bộ bản vẽ tự động – A3", "auto", lambda: self.auto_set("A3")),
+            ("Tạo bộ bản vẽ tự động – A4", "auto", lambda: self.auto_set("A4")),
+            ("Tạo bộ bản vẽ tự động – A2", "auto", lambda: self.auto_set("A2")),
+            ("Tạo bộ bản vẽ tự động – A1", "auto", lambda: self.auto_set("A1")), None,
+            ("Thêm tờ mới", "sheetadd", self.add_sheet),
+            ("Xóa tờ hiện tại", "sheet", self.del_sheet),
+            ("Chèn bảng kê chi tiết", "table", self.add_schedule),
+            ("Đổi số lẻ của dim (0 ↔ 1)", "dimh", self.toggle_decimals), None,
+            ("Độ dày nét / hatch…", "settings", self.weights_dialog),
+            ("Từ khóa thiết bị điện (không dim)…", "equip", self.equip_dialog)])
+        self.config(menu=bar)
+        km = tk.Menu(bar, tearoff=0)
+        km.add_checkbutton(label="Tự cập nhật khi SketchUp gửi dữ liệu mới", variable=self.auto_update)
+        km.add_command(label=" Yêu cầu SketchUp xuất lại", image=self.icon("refresh", True), compound="left",
+                       command=self.request_export)
+        km.add_command(label=" Nạp lại dữ liệu liên kết", image=self.icon("link", True), compound="left",
+                       command=lambda: self.load_model(LIVE, True))
+        bar.add_cascade(label="Kết nối SketchUp", menu=km)
 
-        bar = ttk.Frame(self)
-        bar.pack(side="top", fill="x")
-        for key, label in TOOLS:
-            tk.Radiobutton(bar, text=label.split(" (")[0], value=key, variable=self.tool, indicatoron=False,
-                           padx=8, pady=3, command=self.on_tool).pack(side="left", padx=1, pady=2)
-        ttk.Separator(bar, orient="vertical").pack(side="left", fill="y", padx=6)
-        self.kind_var = tk.StringVar(value="front")
-        ttk.Combobox(bar, width=22, state="readonly", textvariable=self.kind_var,
-                     values=["front", "back", "left", "right", "plan", "axo"]).pack(side="left")
-        ttk.Button(bar, text="Thêm hình chiếu", command=self.add_view).pack(side="left", padx=4)
-        ttk.Button(bar, text="Vừa màn hình (F)", command=self.fit).pack(side="left", padx=4)
-        ttk.Button(bar, text="Hoàn tác (Ctrl+Z)", command=self.do_undo).pack(side="left", padx=4)
+        head = tk.Frame(self, bg=BG_DARK)
+        head.pack(side="top", fill="x")
+        g = self._group(head, "TỆP")
+        self._tbtn(g, "Mở SketchUp", "open", self.open_model)
+        self._tbtn(g, "Mở dự án", "folder", self.open_project)
+        self._tbtn(g, "Lưu", "save", self.save)
+        g = self._group(head, "BẢN VẼ")
+        self._tbtn(g, "Tự động", "auto", lambda: self.auto_set("A3"))
+        self._tbtn(g, "Thêm hình", "viewadd", self.add_view)
+        self.kind_var = tk.StringVar(value=VIEW_KINDS[0][0])
+        ttk.Combobox(g, width=15, state="readonly", textvariable=self.kind_var,
+                     values=[n for n, _ in VIEW_KINDS]).pack(side="left", padx=2)
+        self._tbtn(g, "Thêm tờ", "sheetadd", self.add_sheet)
+        self._tbtn(g, "Bảng kê", "table", self.add_schedule)
+        g = self._group(head, "CÔNG CỤ")
+        self._tbtn(g, "Chọn", "select", tool="select")
+        self._tbtn(g, "Dim ngang", "dimh", tool="dimh")
+        self._tbtn(g, "Dim đứng", "dimv", tool="dimv")
+        self._tbtn(g, "Dim chéo", "dima", tool="dima")
+        self._tbtn(g, "Mặt cắt", "section", tool="section")
+        self._tbtn(g, "Chữ", "text", tool="text")
+        self._tbtn(g, "Đường", "line", tool="line")
+        g = self._group(head, "XUẤT")
+        self._tbtn(g, "PDF", "pdf", lambda: self.export_pdf(False))
+        self._tbtn(g, "SVG", "svg", lambda: self.export("svg", False))
+        self._tbtn(g, "DXF", "dxf", lambda: self.export("dxf", False))
+        g = self._group(head, "TIỆN ÍCH")
+        self._tbtn(g, "Vừa màn", "fit", self.fit)
+        self._tbtn(g, "Hoàn tác", "undo", self.do_undo)
+        self._tbtn(g, "Cập nhật", "refresh", self.request_export)
+        self._tbtn(g, "Nét vẽ", "settings", self.weights_dialog)
+        self._tbtn(g, "Thiết bị", "equip", self.equip_dialog)
 
+        tk.Label(self, textvariable=self.status, anchor="w", bg=BG_DARK, fg="#e5e7ea", padx=10, pady=4,
+                 font=("Segoe UI", 9)).pack(side="bottom", fill="x")
         body = ttk.PanedWindow(self, orient="horizontal")
         body.pack(fill="both", expand=True)
-        left = ttk.Frame(body, width=260)
+        left = ttk.Frame(body, width=270)
+        ttk.Label(left, text="DỰ ÁN", style="Head.TLabel").pack(fill="x")
         self.tree = ttk.Treeview(left, show="tree")
+        sb = ttk.Scrollbar(left, orient="vertical", command=self.tree.yview)
+        self.tree.configure(yscrollcommand=sb.set)
+        sb.pack(side="right", fill="y")
         self.tree.pack(fill="both", expand=True)
         self.tree.bind("<<TreeviewSelect>>", self.on_tree)
+        self.tree.bind("<Double-1>", self.on_tree_dbl)
         body.add(left, weight=0)
-        self.cv = tk.Canvas(body, bg="#8a8f98", highlightthickness=0)
+        self.cv = tk.Canvas(body, bg=CANVAS_BG, highlightthickness=0)
         body.add(self.cv, weight=1)
-        self.props = ttk.Frame(body, width=290, padding=6)
-        body.add(self.props, weight=0)
-        ttk.Label(self, textvariable=self.status, anchor="w", relief="sunken").pack(side="bottom", fill="x")
+        right = ttk.Frame(body, width=300)
+        ttk.Label(right, text="THUỘC TÍNH", style="Head.TLabel").pack(fill="x")
+        self.props = ttk.Frame(right, padding=8)
+        self.props.pack(fill="both", expand=True)
+        body.add(right, weight=0)
 
         cv = self.cv
         cv.bind("<Button-1>", self.on_press)
@@ -176,13 +293,31 @@ class App(tk.Tk):
         self.redraw()
 
     # ------------------------------------------------------------ vẽ
+    def get_photo(self, path, bb, w_mm, h_mm):
+        if not HAVE_PIL:
+            return None
+        wp, hp = max(2, int(w_mm * self.zoom)), max(2, int(h_mm * self.zoom))
+        try:
+            key = (path, os.path.getmtime(path), bb, wp, hp)
+        except OSError:
+            return None
+        ph = self._photo_cache.get(key)
+        if ph is None:
+            im = Image.open(path).convert("RGBA").crop(bb).resize((wp, hp), Image.BILINEAR)
+            ph = ImageTk.PhotoImage(im)
+            if len(self._photo_cache) > 12:
+                self._photo_cache.clear()
+            self._photo_cache[key] = ph
+        return ph
+
     def redraw(self):
         cv = self.cv
         cv.delete("all")
+        self._photos = []
         W, H = S.SIZES[self.sheet.size]
         x0, y0 = self.to_px(0, 0)
         x1, y1 = self.to_px(W, H)
-        cv.create_rectangle(x0 + 4, y0 + 4, x1 + 4, y1 + 4, fill="#555", outline="")
+        cv.create_rectangle(x0 + 5, y0 + 5, x1 + 5, y1 + 5, fill="#4d525a", outline="")
         cv.create_rectangle(x0, y0, x1, y1, fill="white", outline="")
         try:
             prims = S.render_sheet(self.project, self.sheet, self.model, self.renderer)
@@ -190,6 +325,8 @@ class App(tk.Tk):
             self.say("Lỗi dựng bản vẽ: %s" % ex)
             return
         z = self.zoom
+        wt = self.project.weights
+        vis_px = max(1, int(round(wt["vis"] * z * self.lw_boost)))
         for p in prims:
             if p[0] == "L":
                 _, ax, ay, bx, by, w, st, layer, tags = p
@@ -197,7 +334,18 @@ class App(tk.Tk):
                 dash = {"solid": None, "dash": (int(3 * z), int(1.5 * z) + 1),
                         "dashdot": (int(8 * z), int(1.5 * z) + 1, 2, int(1.5 * z) + 1)}[st]
                 kw = {"dash": dash} if dash else {}
-                cv.create_line(a[0], a[1], b[0], b[1], width=max(1.0, w * z * self.lw_boost), capstyle="round", tags=tags, **kw)
+                wpx = max(1, int(round(w * z * (self.lw_boost if layer in MODEL_LAYERS else 1.0))))
+                if layer in ("CUT", "SECTION") and w >= wt["cut"] - 1e-9:
+                    wpx = max(wpx, vis_px + 1)       # xem trên màn hình: nét cắt luôn đậm hơn nét thấy
+                color = "#8c9097" if layer in ("HATCH", "HIDDEN") else "black"
+                cv.create_line(a[0], a[1], b[0], b[1], width=wpx, fill=color, capstyle="round", tags=tags, **kw)
+            elif p[0] == "I":
+                _, cx, cy, w, h, path, bb, tags = p
+                ph = self.get_photo(path, bb, w, h)
+                if ph:
+                    self._photos.append(ph)
+                    px, py = self.to_px(cx, cy)
+                    cv.create_image(px, py, image=ph, anchor="center", tags=tags)
             else:
                 _, x, y, s, size, anc, ang, bold, layer, tags = p
                 px, py = self.to_px(x, y)
@@ -341,7 +489,7 @@ class App(tk.Tk):
             nv = S.View(self.project.new_id(), "section", 0, 0, v.den, v.center,
                         section={"point": list(p1), "normal": list(n), "label": label})
             S.free_cell(self.sheet, self.model, nv)
-            S.auto_dims(nv, self.model)
+            S.auto_dims(nv, self.model, self.project)
             self.sheet.items.append(nv)
             self.tmp = None
             self.sel = ("v", nv.id)
@@ -411,7 +559,7 @@ class App(tk.Tk):
                 dm = (d["tx"] * plan.den) * n[0] + (-d["ty"] * plan.den) * n[1]
                 it.section["point"] = list(G.add(tuple(it.section["point"]), G.mul(n, dm)))
                 if it.auto_dims and self.model:
-                    S.auto_dims(it, self.model)
+                    S.auto_dims(it, self.model, self.project)
             self.redraw()
             return
         if it.type == "line":
@@ -464,10 +612,10 @@ class App(tk.Tk):
         if not self.need_model():
             return
         self.push_undo()
-        v = S.View(self.project.new_id(), self.kind_var.get(), 0, 0, 1, self.model.center)
+        v = S.View(self.project.new_id(), dict(VIEW_KINDS)[self.kind_var.get()], 0, 0, 1, self.model.center)
         v.den = S.best_den(self.sheet.size, self.model, v)
         S.free_cell(self.sheet, self.model, v)
-        S.auto_dims(v, self.model)
+        S.auto_dims(v, self.model, self.project)
         self.sheet.items.append(v)
         self.sel = ("v", v.id)
         self.show_props()
@@ -527,16 +675,58 @@ class App(tk.Tk):
     def refresh_tree(self):
         t = self.tree
         t.delete(*t.get_children())
-        root = t.insert("", "end", "m", text="Mô hình SketchUp", open=True)
+        root = t.insert("", "end", "m", text=" Mô hình SketchUp", image=self.icon("part", True), open=True)
         if self.model:
             sx, sy, sz = self.model.size
-            t.insert(root, "end", text="Tổng thể: %d × %d × %d mm" % (sx, sy, sz))
-            for p in self.model.parts:
+            t.insert(root, "end", text=" Tổng thể: %d × %d × %d mm" % (sx, sy, sz))
+            if self.model.axo:
+                t.insert(root, "end", text=" Có ảnh chụp phối cảnh (vật liệu)", image=self.icon("viewadd", True))
+            for i, p in enumerate(self.model.parts):
                 x, y, z = p.size
-                t.insert(root, "end", text="%s — %d × %d × %d" % (p.name, x, y, z))
-        r2 = t.insert("", "end", "sh", text="Tờ bản vẽ", open=True)
-        for i, s in enumerate(self.project.sheets):
-            t.insert(r2, "end", "s%d" % i, text="%s (%s) — %d hình" % (s.name, s.size, len(s.views())))
+                eq = S.is_equipment(self.project, p)
+                t.insert(root, "end", "p%d" % i, text=" %s%s — %d × %d × %d" % ("[Thiết bị] " if eq else "", p.name, x, y, z),
+                         image=self.icon("equip" if eq else "part", True))
+        r2 = t.insert("", "end", "sh", text=" Tờ bản vẽ", image=self.icon("sheet", True), open=True)
+        for i, s_ in enumerate(self.project.sheets):
+            t.insert(r2, "end", "s%d" % i, text=" %s (%s) — %d hình" % (s_.name, s_.size, len(s_.views())),
+                     image=self.icon("sheet", True))
+        self.say_tree_hint = True
+
+    def on_tree_dbl(self, e):
+        """Nhấp đúp vào chi tiết: đổi giữa 'nội thất' và 'thiết bị điện' (thiết bị không được dim chi tiết)."""
+        iid = self.tree.identify_row(e.y)
+        if self.model and iid and re.fullmatch(r"p\d+", iid):
+            part = self.model.parts[int(iid[1:])]
+            self.push_undo()
+            self.project.equip_override[part.name] = not S.is_equipment(self.project, part)
+            self.after_equip_change()
+
+    def after_equip_change(self):
+        if self.model:
+            for sh in self.project.sheets:
+                for v in sh.views():
+                    if v.auto_dims:
+                        S.auto_dims(v, self.model, self.project)
+        self.refresh_tree()
+        self.redraw()
+
+    def equip_dialog(self):
+        top = tk.Toplevel(self)
+        top.title("Từ khóa thiết bị điện")
+        top.configure(bg=PANEL)
+        ttk.Label(top, text="Chi tiết có tên chứa một trong các từ khóa dưới đây (mỗi dòng một từ) được xem là\n"
+                            "THIẾT BỊ ĐIỆN và không được dim chi tiết. Nhấp đúp vào chi tiết ở cây dự án để đổi riêng từng cái.",
+                  justify="left").pack(padx=10, pady=8)
+        txt = tk.Text(top, width=46, height=18)
+        txt.pack(padx=10)
+        txt.insert("1.0", "\n".join(self.project.equip_keywords))
+
+        def ok():
+            self.push_undo()
+            self.project.equip_keywords = [k for k in txt.get("1.0", "end").split("\n") if k.strip()]
+            top.destroy()
+            self.after_equip_change()
+        ttk.Button(top, text="Áp dụng", command=ok).pack(pady=10)
 
     def on_tree(self, _e):
         sel = self.tree.selection()
@@ -576,8 +766,10 @@ class App(tk.Tk):
             cb.bind("<<ComboboxSelected>>", lambda e: self._set_den(v, cb.get()))
             cb.pack(fill="x")
             self._entry(P, "Tiêu đề", tk.StringVar(value=v.title), lambda x: setattr(v, "title", x))
-            for attr, label in (("hidden", "Hiện nét khuất (nét đứt)"), ("hatch", "Gạch mặt cắt"),
-                                ("auto_dims", "Dim tự động")):
+            flags = [("hidden", "Hiện nét khuất (nét đứt)"), ("hatch", "Gạch mặt cắt"), ("auto_dims", "Dim tự động")]
+            if v.kind == "axo" and self.model and self.model.axo:
+                flags.append(("use_image", "Dùng ảnh chụp SketchUp (thấy vật liệu)"))
+            for attr, label in flags:
                 var = tk.BooleanVar(value=getattr(v, attr))
                 ttk.Checkbutton(P, text=label, variable=var,
                                 command=lambda a=attr, vr=var: self._toggle(v, a, vr.get())).pack(anchor="w")
@@ -633,7 +825,7 @@ class App(tk.Tk):
             except ValueError:
                 pass
         if self.model:
-            S.auto_dims(v, self.model)
+            S.auto_dims(v, self.model, self.project)
         self.redraw()
 
     def _mark_props(self, P, sec):
@@ -680,13 +872,14 @@ class App(tk.Tk):
         self.push_undo()
         sec.section["normal"] = [-c for c in sec.section["normal"]]
         if sec.auto_dims and self.model:
-            S.auto_dims(sec, self.model)
+            S.auto_dims(sec, self.model, self.project)
         self.redraw()
 
     def weights_dialog(self):
         w = self.project.weights
         top = tk.Toplevel(self)
         top.title("Độ dày nét")
+        top.configure(bg=PANEL)
         top.transient(self)
         rows = [("cut", "Nét cắt (mm)"), ("vis", "Nét thấy (mm)"), ("hid", "Nét khuất (mm)"),
                 ("dim", "Nét dim / đường gióng (mm)"), ("hatch_pct", "Hatch = % độ dày nét thấy"),
@@ -755,20 +948,20 @@ class App(tk.Tk):
         self.push_undo()
         v.den = den
         if v.auto_dims and self.model:
-            S.auto_dims(v, self.model)
+            S.auto_dims(v, self.model, self.project)
         self.redraw()
 
     def _toggle(self, v, attr, val):
         self.push_undo()
         setattr(v, attr, val)
         if attr == "auto_dims" and val and self.model:
-            S.auto_dims(v, self.model)
+            S.auto_dims(v, self.model, self.project)
         self.redraw()
 
     def _redim(self, v):
         if self.need_model():
             self.push_undo()
-            S.auto_dims(v, self.model)
+            S.auto_dims(v, self.model, self.project)
             self.redraw()
 
     def _clear_manual(self, v):
@@ -794,7 +987,7 @@ class App(tk.Tk):
             for sh in self.project.sheets:
                 for v in sh.views():
                     if v.auto_dims:
-                        S.auto_dims(v, model)
+                        S.auto_dims(v, model, self.project)
         self.refresh_tree()
         self.show_props()
         self.fit()
@@ -833,6 +1026,25 @@ class App(tk.Tk):
             self.path = p
         self.project.save(self.path)
         self.say("Đã lưu %s" % self.path)
+
+    def export_pdf(self, all_sheets):
+        sheets = self.project.sheets if all_sheets else [self.sheet]
+        p = filedialog.asksaveasfilename(defaultextension=".pdf", filetypes=[("PDF", "*.pdf")],
+                                         initialfile="%s.pdf" % self.project.name)
+        if not p:
+            return
+        try:
+            pages = [S.render_sheet(self.project, sh, self.model, self.renderer) for sh in sheets]
+            pdfout.to_pdf(pages, p, [S.SIZES[sh.size] for sh in sheets])
+        except Exception as ex:  # noqa
+            return messagebox.showerror("Xuất PDF", "Không xuất được PDF:\n%s" % ex)
+        self.say("Đã xuất PDF (%d trang): %s" % (len(sheets), p))
+        if messagebox.askyesno("Xuất PDF", "Đã xuất xong. Mở file PDF?"):
+            try:
+                os.startfile(p)          # Windows
+            except AttributeError:
+                import webbrowser
+                webbrowser.open("file://" + p)
 
     def export(self, fmt, all_sheets):
         sheets = self.project.sheets if all_sheets else [self.sheet]

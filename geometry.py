@@ -2,6 +2,7 @@
 """Hình học: đọc model xuất từ SketchUp, chiếu song song, khử nét khuất, mặt cắt."""
 import json
 import math
+import os
 from collections import defaultdict
 
 # ----------------------------------------------------------------- vector
@@ -52,6 +53,8 @@ class Model:
         self.name = data.get("name", "Model")
         self.parts = [Part(p) for p in data.get("parts", [])]
         self.sections = data.get("sections", [])
+        self.axo = data.get("axo")          # ảnh chụp phối cảnh từ SketchUp (có vật liệu)
+        self.dir = os.path.dirname(os.path.abspath(path)) if path else ""
         b = data.get("bounds")
         if b:
             self.bmin, self.bmax = tuple(b["min"]), tuple(b["max"])

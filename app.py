@@ -39,6 +39,7 @@ class App(tk.Tk):
         self.tmp = None            # trạng thái công cụ nhiều bước
         self.undo = []
         self.live_mtime = 0.0
+        self.lw_boost = 4.0       # phóng độ dày nét khi xem trên màn hình (không ảnh hưởng bản in)
         self.auto_update = tk.BooleanVar(value=True)
         self.status = tk.StringVar(value="Sẵn sàng. Mở dữ liệu SketchUp để bắt đầu.")
         self._build_ui()
@@ -70,6 +71,7 @@ class App(tk.Tk):
         b.add_command(label="Xóa tờ hiện tại", command=self.del_sheet)
         b.add_command(label="Chèn bảng kê chi tiết (kích thước từ SketchUp)", command=self.add_schedule)
         b.add_command(label="Đổi số lẻ của dim (0 ↔ 1)", command=self.toggle_decimals)
+        b.add_command(label="Cài đặt độ dày nét / hatch…", command=self.weights_dialog)
         m.add_cascade(label="Bản vẽ", menu=b)
         k = tk.Menu(m, tearoff=0)
         k.add_checkbutton(label="Tự cập nhật khi SketchUp gửi dữ liệu mới", variable=self.auto_update)
@@ -195,7 +197,7 @@ class App(tk.Tk):
                 dash = {"solid": None, "dash": (int(3 * z), int(1.5 * z) + 1),
                         "dashdot": (int(8 * z), int(1.5 * z) + 1, 2, int(1.5 * z) + 1)}[st]
                 kw = {"dash": dash} if dash else {}
-                cv.create_line(a[0], a[1], b[0], b[1], width=max(1, w * z), capstyle="round", tags=tags, **kw)
+                cv.create_line(a[0], a[1], b[0], b[1], width=max(1.0, w * z * self.lw_boost), capstyle="round", tags=tags, **kw)
             else:
                 _, x, y, s, size, anc, ang, bold, layer, tags = p
                 px, py = self.to_px(x, y)
@@ -212,7 +214,9 @@ class App(tk.Tk):
         s = self.sel
         if not s:
             return None
-        return {"v": "v%d", "t": "t%d", "l": "l%d", "s": "s%d"}[s[0]] % s[1] if s[0] != "d" else "d%d_%d" % (s[1], s[2])
+        if s[0] == "d":
+            return "d%d_%d" % (s[1], s[2])
+        return {"v": "v%d", "t": "t%d", "l": "l%d", "s": "s%d", "k": "k%d"}[s[0]] % s[1]
 
     def draw_selection(self):
         tag = self.sel_tag()
@@ -236,6 +240,10 @@ class App(tk.Tk):
                 m = re.fullmatch(r"d(\d+)_(\d+)", t)
                 if m:
                     return ("d", int(m.group(1)), int(m.group(2)))
+            for t in tags:
+                m = re.fullmatch(r"k(\d+)", t)
+                if m:
+                    return ("k", int(m.group(1)))
             for t in tags:
                 m = re.fullmatch(r"([vtls])(\d+)", t)
                 if m:
@@ -395,6 +403,16 @@ class App(tk.Tk):
             return
         it = self.find_item(d["sel"][1])
         if it is None:
+            return
+        if d["sel"][0] == "k":
+            plan = next((v for v in self.sheet.views() if v.kind == "plan"), None)
+            if plan:
+                n = G.unit(tuple(it.section["normal"]))
+                dm = (d["tx"] * plan.den) * n[0] + (-d["ty"] * plan.den) * n[1]
+                it.section["point"] = list(G.add(tuple(it.section["point"]), G.mul(n, dm)))
+                if it.auto_dims and self.model:
+                    S.auto_dims(it, self.model)
+            self.redraw()
             return
         if it.type == "line":
             it.x1 += d["tx"]; it.x2 += d["tx"]; it.y1 += d["ty"]; it.y2 += d["ty"]
@@ -563,6 +581,17 @@ class App(tk.Tk):
                 var = tk.BooleanVar(value=getattr(v, attr))
                 ttk.Checkbutton(P, text=label, variable=var,
                                 command=lambda a=attr, vr=var: self._toggle(v, a, vr.get())).pack(anchor="w")
+            ttk.Label(P, text="Mức dim tự động").pack(anchor="w", pady=(6, 0))
+            names = ["1 - Chỉ dim tổng", "2 - Chi tiết + tổng", "3 - Chi tiết + cụm + tổng"]
+            lv = ttk.Combobox(P, values=names, state="readonly")
+            lv.set(names[v.dim_level - 1])
+            lv.bind("<<ComboboxSelected>>", lambda e: self._set_dim(v, level=lv.current() + 1))
+            lv.pack(fill="x")
+            self._entry(P, "Khoảng cách tối thiểu dim chi tiết (mm giấy)", tk.StringVar(value=str(v.dim_gap)),
+                        lambda x: self._set_dim(v, gap=x))
+            if v.kind == "section":
+                ttk.Button(P, text="Tùy chỉnh ký hiệu cắt trên mặt bằng…",
+                           command=lambda: self._select(("k", v.id))).pack(fill="x", pady=2)
             ttk.Button(P, text="Dim tự động lại", command=lambda: self._redim(v)).pack(fill="x", pady=2)
             ttk.Button(P, text="Xóa dim thủ công", command=lambda: self._clear_manual(v)).pack(fill="x", pady=2)
             ttk.Button(P, text="Xóa hình chiếu", command=lambda: self.delete_sel(True)).pack(fill="x", pady=2)
@@ -576,6 +605,8 @@ class App(tk.Tk):
             ttk.Label(P, text="Giá trị đọc từ SketchUp: %s mm" % S._fmt(val, 1)).pack(anchor="w")
             ttk.Label(P, text="Kéo dim để chỉnh vị trí đường dim.").pack(anchor="w")
             ttk.Button(P, text="Xóa dim", command=lambda: self.delete_sel(True)).pack(fill="x", pady=4)
+        elif s[0] == "k":
+            self._mark_props(P, self.find_item(s[1]))
         elif s[0] == "t":
             it = self.find_item(s[1])
             ttk.Label(P, text="CHỮ GHI CHÚ", font=("Arial", 11, "bold")).pack(anchor="w")
@@ -586,6 +617,107 @@ class App(tk.Tk):
         else:
             ttk.Label(P, text="ĐỐI TƯỢNG", font=("Arial", 11, "bold")).pack(anchor="w")
             ttk.Button(P, text="Xóa", command=lambda: self.delete_sel(True)).pack(fill="x", pady=4)
+
+    def _select(self, sel):
+        self.sel = sel
+        self.show_props()
+        self.redraw()
+
+    def _set_dim(self, v, level=None, gap=None):
+        self.push_undo()
+        if level:
+            v.dim_level = level
+        if gap is not None:
+            try:
+                v.dim_gap = max(0.5, float(str(gap).replace(",", ".")))
+            except ValueError:
+                pass
+        if self.model:
+            S.auto_dims(v, self.model)
+        self.redraw()
+
+    def _mark_props(self, P, sec):
+        mk = dict(S.MARK_DEFAULTS)
+        mk.update(sec.section.get("mark", {}))
+        ttk.Label(P, text="KÝ HIỆU CẮT – %s" % sec.title, font=("Arial", 11, "bold")).pack(anchor="w")
+        ttk.Label(P, text="Kéo ký hiệu trên mặt bằng để dời vị trí mặt cắt.").pack(anchor="w")
+
+        def setmk(key, conv=float):
+            def f(x):
+                try:
+                    sec.section.setdefault("mark", {})[key] = conv(str(x).replace(",", "."))
+                except ValueError:
+                    pass
+            return f
+
+        def setlabel(x):
+            old = "MẶT CẮT %s-%s" % (sec.section["label"], sec.section["label"])
+            sec.section["label"] = x
+            if sec.title == old:
+                sec.title = "MẶT CẮT %s-%s" % (x, x)
+            self.show_props()
+
+        self._entry(P, "Tên mặt cắt (chữ ở đầu mũi tên)", tk.StringVar(value=sec.section["label"]), setlabel)
+        for key, label in (("text_size", "Cỡ chữ (mm)"), ("arrow_len", "Chiều dài mũi tên (mm)"),
+                           ("stub_len", "Chiều dài nét đậm đầu đường cắt (mm)"),
+                           ("ext", "Đoạn kéo dài ngoài vật thể (mm)"), ("label_gap", "Khoảng cách chữ tới mũi tên (mm)"),
+                           ("stub_w", "Độ dày nét đậm / mũi tên (mm)"), ("line_w", "Độ dày nét giữa (mm)")):
+            self._entry(P, label, tk.StringVar(value=str(mk[key])), setmk(key))
+        ttk.Label(P, text="Kiểu nét giữa").pack(anchor="w")
+        cb = ttk.Combobox(P, values=["dashdot", "solid", "none"], state="readonly")
+        cb.set(mk["mid"])
+        cb.bind("<<ComboboxSelected>>", lambda e: (self.push_undo(), setmk("mid", str)(cb.get()), self.redraw()))
+        cb.pack(fill="x")
+        for key, label in (("visible", "Hiện ký hiệu trên mặt bằng"), ("bold", "Chữ đậm")):
+            var = tk.BooleanVar(value=mk[key])
+            ttk.Checkbutton(P, text=label, variable=var, command=lambda k=key, vr=var: (
+                self.push_undo(), sec.section.setdefault("mark", {}).__setitem__(k, vr.get()), self.redraw())
+            ).pack(anchor="w")
+        ttk.Button(P, text="Đảo hướng nhìn", command=lambda: self._flip_section(sec)).pack(fill="x", pady=2)
+        ttk.Button(P, text="Chọn hình mặt cắt", command=lambda: self._select(("v", sec.id))).pack(fill="x", pady=2)
+
+    def _flip_section(self, sec):
+        self.push_undo()
+        sec.section["normal"] = [-c for c in sec.section["normal"]]
+        if sec.auto_dims and self.model:
+            S.auto_dims(sec, self.model)
+        self.redraw()
+
+    def weights_dialog(self):
+        w = self.project.weights
+        top = tk.Toplevel(self)
+        top.title("Độ dày nét")
+        top.transient(self)
+        rows = [("cut", "Nét cắt (mm)"), ("vis", "Nét thấy (mm)"), ("hid", "Nét khuất (mm)"),
+                ("dim", "Nét dim / đường gióng (mm)"), ("hatch_pct", "Hatch = % độ dày nét thấy"),
+                ("hatch_gap", "Khoảng cách nét hatch (mm giấy)")]
+        vars_ = {}
+        for i, (k, label) in enumerate(rows):
+            ttk.Label(top, text=label).grid(row=i, column=0, sticky="w", padx=8, pady=3)
+            vars_[k] = tk.StringVar(value=str(w[k]))
+            ttk.Entry(top, textvariable=vars_[k], width=10).grid(row=i, column=1, padx=8)
+        ttk.Label(top, text="Phóng nét khi xem trên màn hình (×)").grid(row=len(rows), column=0, sticky="w", padx=8, pady=3)
+        boost = tk.StringVar(value=str(self.lw_boost))
+        ttk.Entry(top, textvariable=boost, width=10).grid(row=len(rows), column=1)
+        ttk.Label(top, text="Giá trị này chỉ để dễ nhìn trên màn hình, bản in/xuất dùng độ dày thật.",
+                  foreground="#555").grid(row=len(rows) + 1, column=0, columnspan=2, padx=8)
+
+        def ok():
+            self.push_undo()
+            for k, var in vars_.items():
+                try:
+                    val = float(var.get().replace(",", "."))
+                    if val > 0:
+                        w[k] = val
+                except ValueError:
+                    pass
+            try:
+                self.lw_boost = max(1.0, float(boost.get().replace(",", ".")))
+            except ValueError:
+                pass
+            top.destroy()
+            self.redraw()
+        ttk.Button(top, text="Áp dụng", command=ok).grid(row=len(rows) + 2, column=0, columnspan=2, pady=8)
 
     def _entry(self, parent, label, var, setter):
         ttk.Label(parent, text=label).pack(anchor="w")

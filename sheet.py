@@ -10,10 +10,14 @@ import geometry as G
 SIZES = {"A4": (297.0, 210.0), "A3": (420.0, 297.0), "A2": (594.0, 420.0),
          "A1": (841.0, 594.0), "A0": (1189.0, 841.0)}
 SCALES = [1, 2, 5, 10, 20, 25, 50, 100, 200, 250, 500, 1000, 2000, 5000]
-DIM_NEAR, DIM_FAR, DIM_SPACE, PAD, TITLE_H = 7.0, 14.0, 18.0, 6.0, 10.0
+DIM_SPACE, PAD, TITLE_H = 32.0, 6.0, 10.0
 TB_W, TB_H = 180.0, 42.0   # khung tên ISO 7200 (rộng tối đa 180 mm)
 
-W_CUT, W_VIS, W_HID, W_DIM, W_HATCH = 0.7, 0.35, 0.18, 0.18, 0.13
+DEFAULT_WEIGHTS = {"cut": 0.30, "vis": 0.05, "hid": 0.05, "dim": 0.05,
+                   "hatch_pct": 50.0, "hatch_gap": 2.5}   # hatch = 50% độ dày nét thấy
+MARK_DEFAULTS = {"visible": True, "text_size": 5.0, "arrow_len": 9.0, "stub_len": 10.0,
+                 "ext": 8.0, "mid": "dashdot", "label_gap": 4.0, "line_w": 0.10, "stub_w": 0.30,
+                 "bold": True}
 
 
 def frame_rect(size):
@@ -32,15 +36,17 @@ def pick_scale(need):
 
 # ------------------------------------------------------------------ item
 class Dim:
-    def __init__(self, p1, p2, kind="h", off=0.0, auto=False):
+    def __init__(self, p1, p2, kind="h", off=0.0, auto=False, stag=0):
         self.p1, self.p2, self.kind, self.off, self.auto = tuple(p1), tuple(p2), kind, off, auto
+        self.stag = stag    # mức so le của chữ khi đoạn dim quá hẹp (0 = chữ nằm giữa)
 
     def to_dict(self):
-        return {"p1": self.p1, "p2": self.p2, "kind": self.kind, "off": self.off, "auto": self.auto}
+        return {"p1": self.p1, "p2": self.p2, "kind": self.kind, "off": self.off,
+                "auto": self.auto, "stag": self.stag}
 
     @staticmethod
     def from_dict(d):
-        return Dim(d["p1"], d["p2"], d["kind"], d["off"], d.get("auto", False))
+        return Dim(d["p1"], d["p2"], d["kind"], d["off"], d.get("auto", False), d.get("stag", 0))
 
 
 class View:
@@ -55,6 +61,8 @@ class View:
         self.hidden = False
         self.hatch = True
         self.auto_dims = True
+        self.dim_level = 3      # 1 = chỉ dim tổng, 2 = tổng + chi tiết, 3 = chi tiết + trung gian + tổng
+        self.dim_gap = 2.5      # khoảng cách tối thiểu giữa 2 dim chi tiết (mm giấy)
         self.dims = []
 
     def camera(self):
@@ -72,12 +80,14 @@ class View:
         return {"type": "view", "id": self.id, "kind": self.kind, "x": self.x, "y": self.y,
                 "den": self.den, "center": self.center, "title": self.title,
                 "section": self.section, "hidden": self.hidden, "hatch": self.hatch,
-                "auto_dims": self.auto_dims, "dims": [d.to_dict() for d in self.dims]}
+                "auto_dims": self.auto_dims, "dim_level": self.dim_level,
+                "dim_gap": self.dim_gap, "dims": [d.to_dict() for d in self.dims]}
 
     @staticmethod
     def from_dict(d):
         v = View(d["id"], d["kind"], d["x"], d["y"], d["den"], d["center"], d.get("title"), d.get("section"))
         v.hidden, v.hatch, v.auto_dims = d.get("hidden", False), d.get("hatch", True), d.get("auto_dims", True)
+        v.dim_level, v.dim_gap = d.get("dim_level", 3), d.get("dim_gap", 2.5)
         v.dims = [Dim.from_dict(x) for x in d.get("dims", [])]
         return v
 
@@ -159,6 +169,7 @@ class Project:
         self.name = "Dự án mới"
         self.model_path = ""
         self.decimals = 0
+        self.weights = dict(DEFAULT_WEIGHTS)
         self.next_id = 1
         self.defaults = {"title": "BẢN VẼ TRIỂN KHAI", "project": "", "owner": "", "number": "BV-01",
                          "rev": "A", "created": "", "approved": "",
@@ -171,7 +182,7 @@ class Project:
 
     def to_dict(self):
         return {"format": "THDRAFT", "version": 1, "name": self.name, "model_path": self.model_path,
-                "decimals": self.decimals, "next_id": self.next_id, "defaults": self.defaults,
+                "decimals": self.decimals, "weights": self.weights, "next_id": self.next_id, "defaults": self.defaults,
                 "sheets": [s.to_dict() for s in self.sheets]}
 
     @staticmethod
@@ -179,6 +190,7 @@ class Project:
         p = Project()
         p.name, p.model_path = d.get("name", ""), d.get("model_path", "")
         p.decimals, p.next_id = d.get("decimals", 0), d.get("next_id", 1)
+        p.weights.update(d.get("weights", {}))
         p.defaults.update(d.get("defaults", {}))
         p.sheets = [Sheet.from_dict(s) for s in d.get("sheets", [])] or [Sheet()]
         return p
@@ -201,36 +213,65 @@ def _unique_mm(vals):
     return [out[k] for k in sorted(out)]
 
 
+def _thin(vals, lo, hi, gap):
+    """Giữ các vị trí cách nhau >= gap (luôn giữ hai đầu lo, hi)."""
+    keep = [lo]
+    for x in vals:
+        if x - keep[-1] >= gap and hi - x >= gap:
+            keep.append(x)
+    keep.append(hi)
+    return keep
+
+
 def auto_dims(view, model):
-    """Dim tổng thể + dim chuỗi theo các chi tiết (đọc từ kích thước thật trong model SketchUp)."""
+    """Dim đầy đủ nhiều tầng, đọc từ kích thước thật các chi tiết trong SketchUp:
+    tầng 1 = dim chi tiết, tầng 2 = dim cụm/trung gian, tầng cuối = dim tổng."""
     view.dims = [d for d in view.dims if not d.auto]
     if view.kind == "axo":
         return
     cam, k = view.camera(), 1.0 / view.den
     umin, umax, vmin, vmax = G.extents(model.corners(), cam)
-    us, vs = [umin, umax], [vmin, vmax]
+    us, vs = [], []
     for p in model.parts:
         c = [(x, y, z) for x in (p.bmin[0], p.bmax[0]) for y in (p.bmin[1], p.bmax[1])
              for z in (p.bmin[2], p.bmax[2])]
         a, b, c2, d = G.extents(c, cam)
         us += [a, b]
         vs += [c2, d]
-    us = [x for x in _unique_mm(us) if umin - 1e-6 <= x <= umax + 1e-6]
-    vs = [x for x in _unique_mm(vs) if vmin - 1e-6 <= x <= vmax + 1e-6]
     P = lambda u, v: cam.unproject(u, v)
-    yb = -vmin * k   # mép dưới hình (giấy, tương đối)
-    xr = umax * k
-    MIN_SEG = 6.0 / k   # bỏ đoạn dim chuỗi quá hẹp (chữ chồng nhau)
-    if 2 < len(us) <= 14:
-        for a, b in zip(us, us[1:]):
-            if b - a >= MIN_SEG:
-                view.dims.append(Dim(P(a, vmin), P(b, vmin), "h", yb + DIM_NEAR, True))
-    view.dims.append(Dim(P(umin, vmin), P(umax, vmin), "h", yb + DIM_FAR, True))
-    if 2 < len(vs) <= 14:
-        for a, b in zip(vs, vs[1:]):
-            if b - a >= MIN_SEG:
-                view.dims.append(Dim(P(umax, a), P(umax, b), "v", xr + DIM_NEAR, True))
-    view.dims.append(Dim(P(umax, vmin), P(umax, vmax), "v", xr + DIM_FAR, True))
+    for axis in ("h", "v"):
+        lo, hi = (umin, umax) if axis == "h" else (vmin, vmax)
+        raw = us if axis == "h" else vs
+        vals = [x for x in _unique_mm(raw) if lo + 1e-6 < x < hi - 1e-6]
+        tiers = []
+        if view.dim_level >= 2 and vals:
+            t1 = _thin(vals, lo, hi, view.dim_gap * view.den)
+            if len(t1) > 2:
+                tiers.append(t1)
+                if view.dim_level >= 3:
+                    t2 = _thin(t1[1:-1], lo, hi, 14.0 * view.den)
+                    if len(t2) > 2 and t2 != t1:
+                        tiers.append(t2)
+        tiers.append([lo, hi])
+        base = -vmin * k if axis == "h" else umax * k
+        cum = 0.0
+        for tier in tiers:
+            segs, stags, cnt = [], [], 0
+            for a, b in zip(tier, tier[1:]):
+                need = len(str(int(round(b - a)))) * 1.25 + 1.0
+                if (b - a) * k < need:
+                    cnt += 1
+                    stags.append(1 if cnt % 2 else 2)
+                else:
+                    cnt = 0
+                    stags.append(0)
+                segs.append((a, b))
+            cum += 6.0 + 2.6 * max(stags)
+            for (a, b), st in zip(segs, stags):
+                if axis == "h":
+                    view.dims.append(Dim(P(a, vmin), P(b, vmin), "h", base + cum, True, st))
+                else:
+                    view.dims.append(Dim(P(umax, a), P(umax, b), "v", base + cum, True, st))
 
 
 # ------------------------------------------------------------------ renderer
@@ -263,29 +304,37 @@ def _fmt(val, dec):
     return ("%.*f" % (dec, val)).replace(".", ",") if dec else str(int(round(val)))
 
 
-def dim_prims(view, d, ox, oy, dec, tags):
+def dim_prims(view, d, ox, oy, dec, tags, wt):
     cam, k = view.camera(), 1.0 / view.den
     u1, v1, _ = cam.project(d.p1)
     u2, v2, _ = cam.project(d.p2)
     x1, y1, x2, y2 = ox + u1 * k, oy - v1 * k, ox + u2 * k, oy - v2 * k
+    wd, wc = wt["dim"], wt["cut"]
     out = []
-    tick = lambda x, y: L(x - 1.2, y + 1.2, x + 1.2, y - 1.2, 0.5, "solid", "DIM", tags)
+    tick = lambda x, y: L(x - 1.2, y + 1.2, x + 1.2, y - 1.2, wc, "solid", "DIM", tags)
+    ts = 2.0 if d.stag else 2.5
     if d.kind == "h":
         yp = oy + d.off
         for x, y in ((x1, y1), (x2, y2)):
             s = 1 if yp >= y else -1
-            out.append(L(x, y + s * 1.5, x, yp + s * 2.0, W_DIM, "solid", "DIM", tags))
+            out.append(L(x, y + s * 1.5, x, yp + s * 2.0, wd, "solid", "DIM", tags))
             out.append(tick(x, yp))
-        out.append(L(min(x1, x2) - 2, yp, max(x1, x2) + 2, yp, W_DIM, "solid", "DIM", tags))
-        out.append(T((x1 + x2) / 2, yp - 0.8, _fmt(abs(u2 - u1), dec), 2.5, "bc", 0, False, "DIM", tags))
+        out.append(L(min(x1, x2) - 2, yp, max(x1, x2) + 2, yp, wd, "solid", "DIM", tags))
+        xm, ty = (x1 + x2) / 2, yp - 0.8 - d.stag * 2.6
+        if d.stag:
+            out.append(L(xm, yp, xm, ty, wd, "solid", "DIM", tags))
+        out.append(T(xm, ty, _fmt(abs(u2 - u1), dec), ts, "bc", 0, False, "DIM", tags))
     elif d.kind == "v":
         xp = ox + d.off
         for x, y in ((x1, y1), (x2, y2)):
             s = 1 if xp >= x else -1
-            out.append(L(x + s * 1.5, y, xp + s * 2.0, y, W_DIM, "solid", "DIM", tags))
+            out.append(L(x + s * 1.5, y, xp + s * 2.0, y, wd, "solid", "DIM", tags))
             out.append(tick(xp, y))
-        out.append(L(xp, min(y1, y2) - 2, xp, max(y1, y2) + 2, W_DIM, "solid", "DIM", tags))
-        out.append(T(xp - 0.8, (y1 + y2) / 2, _fmt(abs(v2 - v1), dec), 2.5, "bc", 90, False, "DIM", tags))
+        out.append(L(xp, min(y1, y2) - 2, xp, max(y1, y2) + 2, wd, "solid", "DIM", tags))
+        ym, tx = (y1 + y2) / 2, xp - 0.8 - d.stag * 2.6
+        if d.stag:
+            out.append(L(xp, ym, tx, ym, wd, "solid", "DIM", tags))
+        out.append(T(tx, ym, _fmt(abs(v2 - v1), dec), ts, "bc", 90, False, "DIM", tags))
     else:  # song song
         dx, dy = x2 - x1, y2 - y1
         n = math.hypot(dx, dy)
@@ -296,37 +345,42 @@ def dim_prims(view, d, ox, oy, dec, tags):
         a2 = (x2 + nx * d.off, y2 + ny * d.off)
         s = 1 if d.off >= 0 else -1
         for (x, y), (ax, ay) in (((x1, y1), a1), ((x2, y2), a2)):
-            out.append(L(x + nx * s * 1.5, y + ny * s * 1.5, ax + nx * s * 2, ay + ny * s * 2, W_DIM, "solid", "DIM", tags))
+            out.append(L(x + nx * s * 1.5, y + ny * s * 1.5, ax + nx * s * 2, ay + ny * s * 2, wd, "solid", "DIM", tags))
             out.append(tick(ax, ay))
-        out.append(L(a1[0] - dx / n * 2, a1[1] - dy / n * 2, a2[0] + dx / n * 2, a2[1] + dy / n * 2, W_DIM, "solid", "DIM", tags))
+        out.append(L(a1[0] - dx / n * 2, a1[1] - dy / n * 2, a2[0] + dx / n * 2, a2[1] + dy / n * 2, wd, "solid", "DIM", tags))
         ang = math.degrees(math.atan2(-dy, dx))
         if ang > 90 or ang <= -90:
             ang += 180 if ang <= -90 else -180
         r = math.radians(ang)
         up = (-math.sin(r), -math.cos(r))
         mx, my = (a1[0] + a2[0]) / 2 + up[0] * 0.8, (a1[1] + a2[1]) / 2 + up[1] * 0.8
-        out.append(T(mx, my, _fmt(math.hypot(u2 - u1, v2 - v1), dec), 2.5, "bc", ang, False, "DIM", tags))
+        out.append(T(mx, my, _fmt(math.hypot(u2 - u1, v2 - v1), dec), ts, "bc", ang, False, "DIM", tags))
     return out
 
 
-def section_marks(plan, sec, model, ox, oy):
-    """Ký hiệu đường cắt trên mặt bằng."""
+def section_marks(plan, sec, model, ox, oy, wt):
+    """Ký hiệu đường cắt trên mặt bằng - mọi thông số lấy từ sec.section['mark'] (tùy chỉnh được)."""
+    mk = dict(MARK_DEFAULTS)
+    mk.update(sec.section.get("mark", {}))
+    if not mk["visible"]:
+        return []
     k = 1.0 / plan.den
-    s = sec.section
-    pt, n = tuple(s["point"]), G.unit(tuple(s["normal"]))
+    pt, n = tuple(sec.section["point"]), G.unit(tuple(sec.section["normal"]))
     t = G.cross(n, (0, 0, 1))
     if G.length(t) < 1e-6:
         return []
     t = G.unit(t)
     smin = min(G.dot(G.sub(c, pt), t) for c in model.corners())
     smax = max(G.dot(G.sub(c, pt), t) for c in model.corners())
-    ext = 8.0 * plan.den
+    ext = mk["ext"] * plan.den
     cam = plan.camera()
     pp = lambda q: (ox + cam.project(q)[0] * k, oy - cam.project(q)[1] * k)
     e1 = pp(G.add(pt, G.mul(t, smin - ext)))
     e2 = pp(G.add(pt, G.mul(t, smax + ext)))
-    tg = ("v%d" % plan.id,)
-    out = [L(e1[0], e1[1], e2[0], e2[1], 0.25, "dashdot", "SECTION", tg)]
+    tg = ("v%d" % plan.id, "k%d" % sec.id)
+    out = []
+    if mk["mid"] != "none":
+        out.append(L(e1[0], e1[1], e2[0], e2[1], mk["line_w"], mk["mid"], "SECTION", tg))
     ux, uy = e2[0] - e1[0], e2[1] - e1[1]
     ul = math.hypot(ux, uy)
     if ul < 1e-6:
@@ -336,44 +390,52 @@ def section_marks(plan, sec, model, ox, oy):
     lx, ly = G.dot(look, cam.right), -G.dot(look, cam.up)
     ll = math.hypot(lx, ly) or 1.0
     lx, ly = lx / ll, ly / ll
+    sw, al = mk["stub_w"], mk["arrow_len"]
     for (ex, ey), sg in ((e1, 1.0), (e2, -1.0)):
-        out.append(L(ex, ey, ex + ux * 10 * sg, ey + uy * 10 * sg, 0.8, "solid", "SECTION", tg))
-        tx, ty = ex + lx * 9, ey + ly * 9
-        out.append(L(ex, ey, tx, ty, 0.8, "solid", "SECTION", tg))
+        out.append(L(ex, ey, ex + ux * mk["stub_len"] * sg, ey + uy * mk["stub_len"] * sg, sw, "solid", "SECTION", tg))
+        tx, ty = ex + lx * al, ey + ly * al
+        out.append(L(ex, ey, tx, ty, sw, "solid", "SECTION", tg))
         for deg in (25, -25):
             a = math.radians(deg)
             hx = math.cos(a) * -lx - math.sin(a) * -ly
             hy = math.sin(a) * -lx + math.cos(a) * -ly
-            out.append(L(tx, ty, tx + hx * 2.8, ty + hy * 2.8, 0.7, "solid", "SECTION", tg))
-        out.append(T(tx + lx * 4, ty + ly * 4, sec.section["label"], 5, "c", 0, True, "SECTION", tg))
+            out.append(L(tx, ty, tx + hx * 2.8, ty + hy * 2.8, sw, "solid", "SECTION", tg))
+        out.append(T(tx + lx * mk["label_gap"], ty + ly * mk["label_gap"], sec.section["label"],
+                     mk["text_size"], "c", 0, mk["bold"], "SECTION", tg))
     return out
 
 
 def view_prims(project, sheet, view, model, renderer):
     out = []
+    wt = project.weights
     tg = ("v%d" % view.id,)
     ox, oy, k = view.x, view.y, 1.0 / view.den
     res = renderer.get(model, view)
     P = lambda s: (ox + s[0] * k, oy - s[1] * k, ox + s[2] * k, oy - s[3] * k)
     for s in res.visible:
-        out.append(L(*P(s), W_VIS, "solid", "VISIBLE", tg))
+        out.append(L(*P(s), wt["vis"], "solid", "VISIBLE", tg))
     for s in res.hidden:
-        out.append(L(*P(s), W_HID, "dash", "HIDDEN", tg))
+        out.append(L(*P(s), wt["hid"], "dash", "HIDDEN", tg))
     if view.kind == "section":
         if view.hatch:
-            for s in G.hatch_lines(res.cut, 2.5 * view.den):
-                out.append(L(*P(s), W_HATCH, "solid", "HATCH", tg))
+            hw = max(wt["vis"] * wt["hatch_pct"] / 100.0, 0.01)
+            for s in G.hatch_lines(res.cut, wt["hatch_gap"] * view.den):
+                out.append(L(*P(s), hw, "solid", "HATCH", tg))
         for s in res.cut:
-            out.append(L(*P(s), W_CUT, "solid", "CUT", tg))
+            out.append(L(*P(s), wt["cut"], "solid", "CUT", tg))
     for i, d in enumerate(view.dims):
-        out += dim_prims(view, d, ox, oy, project.decimals, tg + ("d%d_%d" % (view.id, i),))
+        out += dim_prims(view, d, ox, oy, project.decimals, tg + ("d%d_%d" % (view.id, i),), wt)
     if view.kind == "plan":
         for sec in sheet.views():
             if sec.kind == "section":
-                out += section_marks(view, sec, model, ox, oy)
+                out += section_marks(view, sec, model, ox, oy, wt)
     umin, umax, vmin, vmax = res.extent
-    ty = oy - vmin * k + (6.0 if view.kind == "axo" else DIM_FAR + 9.0)
-    out.append(L(ox - 30, ty - 4.5, ox + 30, ty - 4.5, 0.5, "solid", "TEXT", tg))
+    bottom = oy - vmin * k
+    hdims = [d.off for d in view.dims if d.kind == "h"]
+    if hdims:
+        bottom = max(bottom, oy + max(hdims))
+    ty = bottom + (6.0 if view.kind == "axo" else 9.0)
+    out.append(L(ox - 30, ty - 4.5, ox + 30, ty - 4.5, 0.35, "solid", "TEXT", tg))
     out.append(T(ox, ty, "%s   TL 1:%d" % (view.title, view.den), 4, "c", 0, True, "TEXT", tg))
     return out
 
